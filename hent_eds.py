@@ -27,6 +27,7 @@ import csv
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -57,7 +58,7 @@ def log(tekst):
 # Hentning fra Energi Data Service
 # ---------------------------------------------------------------------------
 PAUSE = 5          # sekunder mellem forespørgsler, så Energi Data Service ikke afviser os
-AKT_TIMER = 6      # aktiveringer hentes i bidder af 6 timer (ca. 21.600 rækker pr. bid)
+AKT_TIMER = 24     # aktiveringer hentes ét døgn pr. forespørgsel (færrest mulige forespørgsler)
 
 
 def _hent_url(datasaet, kolonner, start_txt, slut_txt):
@@ -77,9 +78,15 @@ def _hent_url(datasaet, kolonner, start_txt, slut_txt):
                 data = json.load(svar)
             return data.get("records", [])
         except urllib.error.HTTPError as fejl:
-            if fejl.code == 429:   # for mange forespørgsler: vent det, serveren beder om
-                vent = int(fejl.headers.get("Retry-After") or 0) or 60 * forsoeg
-                log(f"  {datasaet}: for mange forespørgsler, venter {vent} sek. (forsøg {forsoeg})")
+            if fejl.code == 429:   # for mange forespørgsler: vent præcis det, serveren beder om
+                try:
+                    besked = fejl.read().decode("utf-8", "replace")
+                except Exception:
+                    besked = ""
+                m = re.search(r"(\d+)\s*second", besked)
+                vent = int(m.group(1)) if m else int(fejl.headers.get("Retry-After") or 0) or 120 * forsoeg
+                vent += 5
+                log(f"  {datasaet}: for mange forespørgsler, venter {vent} sek. (forsøg {forsoeg}). Svar: {besked[:200]}")
                 time.sleep(vent)
             else:
                 log(f"  {datasaet}: forsøg {forsoeg} fejlede ({fejl})")
