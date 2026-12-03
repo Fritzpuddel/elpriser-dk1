@@ -30,6 +30,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -55,25 +56,53 @@ def log(tekst):
 # ---------------------------------------------------------------------------
 # Hentning fra Energi Data Service
 # ---------------------------------------------------------------------------
-def hent(datasaet, kolonner, start, slut):
-    """Henter alle rækker for DK1 mellem start og slut (datoer, slut ikke med)."""
+PAUSE = 5          # sekunder mellem forespørgsler, så Energi Data Service ikke afviser os
+AKT_TIMER = 6      # aktiveringer hentes i bidder af 6 timer (ca. 21.600 rækker pr. bid)
+
+
+def _hent_url(datasaet, kolonner, start_txt, slut_txt):
     params = {
-        "start": start.strftime("%Y-%m-%dT00:00"),
-        "end": slut.strftime("%Y-%m-%dT00:00"),
+        "start": start_txt,
+        "end": slut_txt,
         "filter": json.dumps({"PriceArea": [PRISOMRAADE]}),
         "columns": ",".join(kolonner),
         "limit": "0",   # 0 = alle rækker
     }
     url = API + datasaet + "?" + urllib.parse.urlencode(params)
-    for forsoeg in range(1, 4):
+    req = urllib.request.Request(url, headers={"User-Agent": "elpriser-dk1 (Raspberry Pi)"})
+    for forsoeg in range(1, 6):
+        time.sleep(PAUSE)
         try:
-            with urllib.request.urlopen(url, timeout=300) as svar:
+            with urllib.request.urlopen(req, timeout=300) as svar:
                 data = json.load(svar)
             return data.get("records", [])
+        except urllib.error.HTTPError as fejl:
+            if fejl.code == 429:   # for mange forespørgsler: vent det, serveren beder om
+                vent = int(fejl.headers.get("Retry-After") or 0) or 60 * forsoeg
+                log(f"  {datasaet}: for mange forespørgsler, venter {vent} sek. (forsøg {forsoeg})")
+                time.sleep(vent)
+            else:
+                log(f"  {datasaet}: forsøg {forsoeg} fejlede ({fejl})")
+                time.sleep(30 * forsoeg)
         except Exception as fejl:  # netværksfejl, timeout osv.
             log(f"  {datasaet}: forsøg {forsoeg} fejlede ({fejl})")
-            time.sleep(10 * forsoeg)
-    raise RuntimeError(f"Kunne ikke hente {datasaet} for {start}")
+            time.sleep(30 * forsoeg)
+    raise RuntimeError(f"Kunne ikke hente {datasaet} for {start_txt}")
+
+
+def hent(datasaet, kolonner, start, slut):
+    """Henter alle rækker for DK1 mellem start og slut (datoer, slut ikke med)."""
+    if datasaet != "AfrrEnergyActivation":
+        return _hent_url(datasaet, kolonner, start.strftime("%Y-%m-%dT00:00"), slut.strftime("%Y-%m-%dT00:00"))
+    # Aktiveringer er store (én række pr. sekund), så de hentes i mindre bidder
+    alle = []
+    t = dt.datetime.combine(start, dt.time())
+    slut_t = dt.datetime.combine(slut, dt.time())
+    while t < slut_t:
+        t2 = min(t + dt.timedelta(hours=AKT_TIMER), slut_t)
+        alle += _hent_url(datasaet, kolonner, t.strftime("%Y-%m-%dT%H:%M"), t2.strftime("%Y-%m-%dT%H:%M"))
+        t = t2
+    return alle
 
 
 def tid(tekst):
@@ -235,7 +264,11 @@ def main():
         dag = naeste
 
     if not a.ingen_push:
-        skub(f"Data {fra} til {til - dt.timedelta(days=1)}")
+        try:
+            skub(f"Data {fra} til {til - dt.timedelta(days=1)}")
+        except Exception as e:
+            fejl += 1
+            log(f"FEJL ved skub til GitHub: {e}")
     sys.exit(1 if fejl else 0)
 
 
